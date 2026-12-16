@@ -133,7 +133,7 @@ TYPE(oft_ml_fem_type), TARGET, PUBLIC :: ML_oft_blagrange !< Multilevel finite e
 CLASS(oft_scalar_bfem), POINTER, PUBLIC :: oft_blagrange => NULL() !< Lagrange finite element representation
 TYPE(oft_ml_fem_type), TARGET, PUBLIC :: ML_oft_blagrange_p !< Multilevel finite element representation for pressure (if incompressible)
 CLASS(oft_scalar_bfem), POINTER, PUBLIC :: oft_blagrange_p => NULL() !< Lagrange finite element representation for pressure (if incompressible)
-PUBLIC xmhd_2d_plot, build_approx_jacobian
+PUBLIC xmhd_2d_plot, build_approx_jacobian, build_energy_matrix
 CONTAINS
 
 !---------------------------------------------------------------------------
@@ -371,7 +371,10 @@ character(LEN=TDIFF_RST_LEN) :: rst_char
 integer(i4) :: i,j,io_stat,rst_tmp,npre
 real(r8) :: n_avg, u_avg(3), T_avg, psi_avg, by_avg,elapsed_time,diag_save(5)
 real(r8), pointer :: plot_vals(:),plot_vec(:,:)
+CLASS(oft_matrix), POINTER :: emat !< Perturbation energy matrix (energy_mat.h5)
+real(r8) :: energy0
 current_sim=>self
+NULLIFY(emat)
 !---------------------------------------------------------------------------
 ! Set boundary conditions not alreadys set
 !---------------------------------------------------------------------------
@@ -411,6 +414,16 @@ self%jac_dt=self%dt
 CALL build_approx_jacobian(self,self%u0)
 CALL self%jacobian%save('lin_ops.h5', 'jacobian', bc_flags=[self%n_bc, self%velx_bc, self%vely_bc, self%velz_bc, self%T_bc, self%psi_bc, self%by_bc], &
                              nfields=self%fe_rep%nfields)
+!---Perturbation energy matrix about the same state, E = u^T W u / 2 [J/m], for energy-norm
+!---analysis. Same layout and bc_flags as the Jacobian; boundary rows are left unmodified.
+CALL build_energy_matrix(self,self%u0,emat)
+CALL emat%save('energy_mat.h5', 'energymat', bc_flags=[self%n_bc, self%velx_bc, self%vely_bc, self%velz_bc, self%T_bc, self%psi_bc, self%by_bc], &
+               nfields=self%fe_rep%nfields)
+CALL emat%apply(u,v)
+energy0 = 0.5d0*u%dot(v)
+IF(oft_env%head_proc)WRITE(*,'(2X,A,ES16.8,A)')'Perturbation energy of initial state = ',energy0,' J/m'
+CALL emat%delete
+DEALLOCATE(emat)
 !---------------------------------------------------------------------------
 ! Setup linear solver
 !---------------------------------------------------------------------------
@@ -1716,6 +1729,131 @@ DEALLOCATE(tmp,n_weights,vel_weights, T_weights, &
           by_weights, psi_weights)
 DEALLOCATE(psi_vac_weights)
 end subroutine build_approx_jacobian
+!---------------------------------------------------------------------------
+!> Assemble the perturbation energy matrix about an equilibrium state
+!!
+!! Builds the symmetric matrix \f$ W \f$ for which \f$ E = \frac{1}{2}\tilde{u}^T W \tilde{u} \f$
+!! is the energy of a perturbation \f$ \tilde{u} \f$ about `eq`, in J/m (per unit length
+!! in the ignorable direction):
+!! \f[ E = \int \left[ \frac{1}{2} m_i n_0 |\tilde{v}|^2
+!!   + \frac{|\nabla \tilde{\psi}|^2 + \tilde{B}_y^2}{2 \mu_0}
+!!   + \frac{k T_0}{n_0} \tilde{n}^2 + \frac{k n_0}{(\gamma - 1) T_0} \tilde{T}^2 \right] dA \f]
+!! The thermal terms are the two-species (\f$ p = 2 n k T \f$) form of the Chu (1965)
+!! disturbance energy. \f$ W \f$ is block diagonal over the seven fields, and its density
+!! block acts on density stored over `den_scale`, like the state vector.
+!!
+!! Boundary rows are left unmodified, so \f$ W \f$ is exactly symmetric; remove Dirichlet
+!! DOFs before using it as a norm. It is positive definite on the interior DOFs when
+!! \f$ n_0, T_0 > 0 \f$ and \f$ \gamma > 1 \f$, because \f$ \tilde{\psi} = 0 \f$ on the walls.
+!! Only Cartesian, compressible runs are supported.
+!---------------------------------------------------------------------------
+SUBROUTINE build_energy_matrix(self,eq,emat)
+CLASS(oft_xmhd_2d_sim), INTENT(inout) :: self
+CLASS(oft_vector), INTENT(inout) :: eq !< Equilibrium state
+CLASS(oft_matrix), POINTER, INTENT(inout) :: emat !< Energy matrix (created if not associated)
+INTEGER(i4) :: i, nbad
+REAL(r8) :: k_boltz, m_i, gamma
+REAL(r8), POINTER, DIMENSION(:) :: n_weights, T_weights
+INTEGER(KIND=omp_lock_kind), ALLOCATABLE, DIMENSION(:) :: tlocks
+CLASS(oft_vector), POINTER :: tmp
+TYPE(oft_quad_type), POINTER :: quad
+IF(self%cyl_flag)CALL oft_abort('Cylindrical geometry is not supported', &
+  'build_energy_matrix',__FILE__)
+IF(self%incomp)CALL oft_abort('Incompressible runs are not supported', &
+  'build_energy_matrix',__FILE__)
+IF(ANY(self%gamma<=1.d0))CALL oft_abort('Energy norm needs gamma > 1', &
+  'build_energy_matrix',__FILE__)
+quad=>oft_blagrange%quad
+IF(.NOT.ASSOCIATED(emat))CALL self%fe_rep%mat_create(emat)
+CALL emat%zero
+NULLIFY(n_weights,T_weights)
+CALL eq%get_local(n_weights,1)
+CALL eq%get_local(T_weights,5)
+k_boltz = self%k_boltz
+nbad = 0
+ALLOCATE(tlocks(self%fe_rep%nfields))
+DO i=1,self%fe_rep%nfields
+  CALL omp_init_lock(tlocks(i))
+END DO
+!$omp parallel private(m_i,gamma) reduction(+:nbad)
+BLOCK
+LOGICAL :: curved
+INTEGER(i4) :: ik, jr, jc, m
+INTEGER(i4), POINTER, DIMENSION(:) :: cell_dofs
+REAL(r8) :: n, T, w_v, w_n, w_T, w_b, jac_mat(3,4), jac_det, int_factor
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals
+REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: basis_grads
+TYPE(oft_1d_int), ALLOCATABLE, DIMENSION(:) :: iloc
+TYPE(oft_local_mat), ALLOCATABLE, DIMENSION(:,:) :: emat_loc
+ALLOCATE(basis_vals(oft_blagrange%nce),basis_grads(3,oft_blagrange%nce))
+ALLOCATE(cell_dofs(oft_blagrange%nce))
+ALLOCATE(emat_loc(self%fe_rep%nfields,self%fe_rep%nfields))
+ALLOCATE(iloc(self%fe_rep%nfields))
+DO ik=1,self%fe_rep%nfields
+  iloc(ik)%v=>cell_dofs
+END DO
+CALL self%fe_rep%mat_setup_local(emat_loc)
+!$omp do
+DO i=1,mesh%nc
+  IF(self%ignore_rmask(mesh%reg(i)))CYCLE ! Skip cells in ignored regions
+  curved=cell_is_curved(mesh,i)
+  CALL oft_blagrange%ncdofs(i,cell_dofs)
+  CALL self%fe_rep%mat_zero_local(emat_loc)
+  m_i = self%m_i(mesh%reg(i))
+  gamma = self%gamma(mesh%reg(i))
+  DO m=1,quad%np
+    IF(curved.OR.(m==1))CALL mesh%jacobian(i,quad%pts(:,m),jac_mat,jac_det)
+    DO jr=1,oft_blagrange%nce
+      CALL oft_blag_eval(oft_blagrange,i,jr,quad%pts(:,m),basis_vals(jr))
+      CALL oft_blag_geval(oft_blagrange,i,jr,quad%pts(:,m),basis_grads(:,jr),jac_mat)
+    END DO
+    int_factor = jac_det*quad%wts(m)
+    !---Equilibrium density (physical units) and temperature at this point
+    n = DOT_PRODUCT(n_weights(cell_dofs),basis_vals)*self%den_scale
+    T = DOT_PRODUCT(T_weights(cell_dofs),basis_vals)
+    IF((n<=0.d0).OR.(T<=0.d0))THEN
+      nbad = nbad + 1
+      CYCLE
+    END IF
+    !---Weights of 1/2 u^T W u: twice each energy density coefficient
+    w_v = m_i*n                                    ! 1/2 m_i n |v|^2
+    w_n = 2.d0*k_boltz*T/n*self%den_scale**2       ! k T n~^2/n, n~ stored over den_scale
+    w_T = 2.d0*k_boltz*n/((gamma-1.d0)*T)          ! k n T~^2/((gamma-1) T)
+    w_b = 1.d0/mu0                                 ! (|grad psi~|^2 + By~^2)/(2 mu0)
+    DO jr=1,oft_blagrange%nce
+      DO jc=1,oft_blagrange%nce
+        emat_loc(1,1)%m(jr,jc) = emat_loc(1,1)%m(jr,jc) &
+          + w_n*basis_vals(jr)*basis_vals(jc)*int_factor
+        DO ik=2,4
+          emat_loc(ik,ik)%m(jr,jc) = emat_loc(ik,ik)%m(jr,jc) &
+            + w_v*basis_vals(jr)*basis_vals(jc)*int_factor
+        END DO
+        emat_loc(5,5)%m(jr,jc) = emat_loc(5,5)%m(jr,jc) &
+          + w_T*basis_vals(jr)*basis_vals(jc)*int_factor
+        emat_loc(6,6)%m(jr,jc) = emat_loc(6,6)%m(jr,jc) &
+          + w_b*DOT_PRODUCT(basis_grads(1:2,jr),basis_grads(1:2,jc))*int_factor
+        emat_loc(7,7)%m(jr,jc) = emat_loc(7,7)%m(jr,jc) &
+          + w_b*basis_vals(jr)*basis_vals(jc)*int_factor
+      END DO
+    END DO
+  END DO
+  CALL self%fe_rep%mat_add_local(emat,emat_loc,iloc,tlocks)
+END DO
+CALL self%fe_rep%mat_destroy_local(emat_loc)
+DEALLOCATE(basis_vals,basis_grads,cell_dofs,emat_loc,iloc)
+END BLOCK
+!$omp end parallel
+DO i=1,self%fe_rep%nfields
+  CALL omp_destroy_lock(tlocks(i))
+END DO
+DEALLOCATE(tlocks)
+IF(nbad>0)CALL oft_abort('Equilibrium density or temperature is not positive', &
+  'build_energy_matrix',__FILE__)
+CALL self%fe_rep%vec_create(tmp)
+CALL emat%assemble(tmp)
+CALL tmp%delete
+DEALLOCATE(tmp,n_weights,T_weights)
+END SUBROUTINE build_energy_matrix
 
 !---------------------------------------------------------------------------
 !> Update matrix-free Jacobian on all levels with new solution
